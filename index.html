@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Star Catcher — built by an AI agent from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0b1026; overflow: hidden; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 12px; text-align: center;
+    color: rgba(255,255,255,.55); font-size: 13px; letter-spacing: .04em;
+    pointer-events: none; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hint">move with mouse, touch or arrow keys</div>
+<script>
+"use strict";
+// Star Catcher — a tiny browser game built by an AI coding agent from ONE prompt:
+// "a star-catcher: a basket slides along the bottom of a night sky, stars fall
+//  from above — catch them for points, miss three and it's over. 30-second
+//  rounds, a score, a best score that stays saved."
+//
+// How to play: move the basket, catch falling stars (+10), golden stars are
+// worth +25. Miss 3 stars and the round ends. Beat your best in 30 seconds.
+// ?auto=1 turns on autopilot (the basket chases the nearest star) — used to
+// demo the game hands-free.
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+let W = 0, H = 0, SCALE = 1;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  SCALE = Math.min(W / 540, H / 960);
+  basket.y = H - Math.round(120 * SCALE);
+  basket.w = Math.round(150 * SCALE);
+  basket.h = Math.round(26 * SCALE);
+}
+window.addEventListener('resize', resize);
+
+const params = new URLSearchParams(location.search);
+const AUTO = params.get('auto') === '1';
+
+const basket = { x: 0, y: 0, w: 150, h: 26, targetX: 0 };
+let stars = [];          // falling objects: {x, y, vy, r, kind, rot, vr}
+let bgStars = [];        // twinkling background stars
+let score = 0, best = 0, misses = 0, timeLeft = 30, round = 0;
+let state = 'ready';     // ready | playing | over
+let lastSpawn = 0, lastTick = 0, elapsed = 0;
+let particles = [];      // catch sparkles: {x, y, vx, vy, life, color}
+let flash = 0;
+
+try { best = parseInt(localStorage.getItem('star-catcher-best') || '0', 10) || 0; } catch (e) { best = 0; }
+
+for (let i = 0; i < 90; i++) {
+  bgStars.push({ x: Math.random(), y: Math.random(), r: 0.6 + Math.random() * 1.8, p: Math.random() * Math.PI * 2, s: 0.5 + Math.random() * 1.5 });
+}
+
+function reset() {
+  stars = []; particles = [];
+  score = 0; misses = 0; timeLeft = 30; elapsed = 0; lastSpawn = 0;
+  basket.x = W / 2; basket.targetX = W / 2;
+}
+
+function spawnStar(now) {
+  const golden = Math.random() < 0.18;
+  const r = (golden ? 20 : 15) * SCALE;
+  stars.push({
+    x: 30 + Math.random() * (W - 60),
+    y: -30,
+    vy: (140 + Math.random() * 120 + round * 12) * SCALE,
+    r: r, kind: golden ? 'gold' : 'star',
+    rot: Math.random() * Math.PI * 2, vr: (Math.random() - 0.5) * 3,
+  });
+  lastSpawn = now;
+}
+
+function burst(x, y, color) {
+  for (let i = 0; i < 14; i++) {
+    const a = Math.random() * Math.PI * 2, sp = (60 + Math.random() * 160) * SCALE;
+    particles.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40 * SCALE, life: 0.5 + Math.random() * 0.3, color: color });
+  }
+}
+
+function drawStar(x, y, r, rot, color) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const a = (i * Math.PI) / 5 - Math.PI / 2;
+    if (i === 0) ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+    else ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function drawBackground(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b1026'); g.addColorStop(0.6, '#1b2350'); g.addColorStop(1, '#3a2b5e');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // moon
+  ctx.fillStyle = '#f5f0dc';
+  ctx.beginPath(); ctx.arc(W * 0.82, H * 0.12, 44 * SCALE, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(11,16,38,0.25)';
+  ctx.beginPath(); ctx.arc(W * 0.82 - 14 * SCALE, H * 0.12 - 8 * SCALE, 34 * SCALE, 0, Math.PI * 2); ctx.fill();
+  // twinkling stars
+  for (const s of bgStars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(t * s.s + s.p));
+    ctx.fillStyle = 'rgba(255,255,255,' + a.toFixed(2) + ')';
+    ctx.beginPath(); ctx.arc(s.x * W, s.y * H, s.r * SCALE, 0, Math.PI * 2); ctx.fill();
+  }
+  // distant hills
+  ctx.fillStyle = '#141a38';
+  ctx.beginPath(); ctx.moveTo(0, H * 0.86);
+  ctx.quadraticCurveTo(W * 0.25, H * 0.80, W * 0.5, H * 0.86);
+  ctx.quadraticCurveTo(W * 0.75, H * 0.92, W, H * 0.85);
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+}
+
+function drawBasket() {
+  const x = basket.x - basket.w / 2, y = basket.y;
+  ctx.fillStyle = '#ff5fa2';
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + basket.w, y);
+  ctx.lineTo(x + basket.w - 14 * SCALE, y + basket.h);
+  ctx.lineTo(x + 14 * SCALE, y + basket.h);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.fillRect(x + 10 * SCALE, y + 4 * SCALE, basket.w - 20 * SCALE, 4 * SCALE);
+  ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 3 * SCALE;
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + basket.w, y); ctx.stroke();
+}
+
+function drawHUD() {
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 ' + Math.round(44 * SCALE) + 'px system-ui, sans-serif';
+  ctx.fillText('SCORE ' + score, 20 * SCALE, 18 * SCALE);
+  ctx.font = '600 ' + Math.round(26 * SCALE) + 'px system-ui, sans-serif';
+  ctx.fillStyle = '#ffd166';
+  ctx.fillText('BEST ' + Math.max(best, score), 20 * SCALE, 74 * SCALE);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 ' + Math.round(44 * SCALE) + 'px system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(Math.ceil(timeLeft) + 's', W - 20 * SCALE, 18 * SCALE);
+  ctx.textAlign = 'left';
+  // misses as hearts
+  ctx.font = Math.round(34 * SCALE) + 'px system-ui, sans-serif';
+  let hearts = '';
+  for (let i = 0; i < 3; i++) hearts += i < 3 - misses ? '♥' : '♡';
+  ctx.fillStyle = '#ff5fa2';
+  ctx.fillText(hearts, W - 20 * SCALE - ctx.measureText(hearts).width, 74 * SCALE);
+}
+
+function drawCenter(text, sub, color) {
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color || '#ffffff';
+  ctx.font = '800 ' + Math.round(64 * SCALE) + 'px system-ui, sans-serif';
+  ctx.fillText(text, W / 2, H * 0.42);
+  if (sub) {
+    ctx.font = '600 ' + Math.round(28 * SCALE) + 'px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.fillText(sub, W / 2, H * 0.42 + 58 * SCALE);
+  }
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+}
+
+function tick(now) {
+  const dt = Math.min((now - lastTick) / 1000 || 0, 0.05);
+  lastTick = now;
+  const t = now / 1000;
+
+  drawBackground(t);
+  if (flash > 0) { ctx.fillStyle = 'rgba(255,209,102,' + (flash * 0.25).toFixed(2) + ')'; ctx.fillRect(0, 0, W, H); flash -= dt * 3; }
+
+  if (state === 'playing') {
+    elapsed += dt;
+    timeLeft = Math.max(0, 30 - elapsed);
+    if (now - lastSpawn > 620) spawnStar(now);
+    if (AUTO) {
+      let nearest = null;
+      for (const s of stars) if (!nearest || s.y > nearest.y) nearest = s;
+      if (nearest) basket.targetX = nearest.x;
+    }
+    basket.x += (basket.targetX - basket.x) * Math.min(1, dt * 14);
+    basket.x = Math.max(basket.w / 2, Math.min(W - basket.w / 2, basket.x));
+
+    for (let i = stars.length - 1; i >= 0; i--) {
+      const s = stars[i];
+      s.y += s.vy * dt; s.rot += s.vr * dt;
+      const caught = s.y + s.r >= basket.y && s.y - s.r <= basket.y + basket.h &&
+        Math.abs(s.x - basket.x) <= basket.w / 2 + s.r * 0.4;
+      if (caught) {
+        const pts = s.kind === 'gold' ? 25 : 10;
+        score += pts;
+        burst(s.x, s.y, s.kind === 'gold' ? '#ffd166' : '#9be7ff');
+        if (s.kind === 'gold') flash = 1;
+        stars.splice(i, 1);
+      } else if (s.y - s.r > H) {
+        misses++;
+        stars.splice(i, 1);
+        if (misses >= 3) { endRound(); }
+      }
+    }
+    if (timeLeft <= 0) endRound();
+  }
+
+  for (const s of stars) drawStar(s.x, s.y, s.r, s.rot, s.kind === 'gold' ? '#ffd166' : '#9be7ff');
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * SCALE * dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = Math.max(0, p.life * 2);
+    ctx.beginPath(); ctx.arc(p.x, p.y, 4 * SCALE, 0, Math.PI * 2); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  drawBasket();
+  drawHUD();
+
+  if (state === 'ready') drawCenter('STAR CATCHER', AUTO ? 'autopilot demo — sit back' : 'tap to start — catch the stars!', '#ffffff');
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(11,16,38,0.55)'; ctx.fillRect(0, 0, W, H);
+    drawCenter('TIME UP!', 'score ' + score + '  ·  best ' + best + ' — tap to play again', '#ffd166');
+  }
+  requestAnimationFrame(tick);
+}
+
+function endRound() {
+  state = 'over';
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem('star-catcher-best', String(best)); } catch (e) {}
+  }
+}
+
+function startRound() {
+  reset();
+  round++;
+  state = 'playing';
+  lastTick = performance.now();
+  document.getElementById('hint').style.display = 'none';
+}
+
+function pointerX(clientX) {
+  const rect = canvas.getBoundingClientRect();
+  basket.targetX = clientX - rect.left;
+}
+
+canvas.addEventListener('pointermove', (e) => { if (state === 'playing') pointerX(e.clientX); });
+canvas.addEventListener('pointerdown', (e) => {
+  if (state !== 'playing') { startRound(); return; }
+  pointerX(e.clientX);
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowLeft') basket.targetX = Math.max(basket.w / 2, basket.targetX - 60 * SCALE);
+  if (e.key === 'ArrowRight') basket.targetX = Math.min(W - basket.w / 2, basket.targetX + 60 * SCALE);
+  if ((e.key === ' ' || e.key === 'Enter') && state !== 'playing') startRound();
+});
+
+resize();
+basket.x = W / 2; basket.targetX = W / 2;
+requestAnimationFrame(tick);
+if (AUTO) { setTimeout(startRound, 600); }
+</script>
+</body>
+</html>
